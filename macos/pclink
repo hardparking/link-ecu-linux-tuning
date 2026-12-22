@@ -7,10 +7,14 @@
 #   PCLINK_DESKTOP virtual desktop size, a bit under your screen's "looks like" size
 here=${0:A:h}
 : ${WINE:="$HOME/Applications/Wine PCLink.app/Contents/Resources/wine/bin/wine"}
-: ${WINEPREFIX:=$HOME/.wine-pclink}
 : ${PCLINK_DESKTOP:=1500x940}
-: ${PCLINK_EXE:='C:\Program Files (x86)\PCLink G5\PCLink.exe'}
+: ${WINEPREFIX:=$HOME/.wine-pclink}
 export WINEPREFIX
+# the installer picks either of these depending on how it's run
+if [[ -z $PCLINK_EXE ]]; then
+    PCLINK_EXE='C:\Program Files (x86)\PCLink G5\PCLink.exe'
+    [[ -f "$WINEPREFIX/drive_c/Link G5/PCLink G5/PCLink.exe" ]] && PCLINK_EXE='C:\Link G5\PCLink G5\PCLink.exe'
+fi
 
 bridge=$here/ftdi-bridge/ftdi-bridge
 if [[ -x $bridge ]] && ! pgrep -qf "$bridge"; then
