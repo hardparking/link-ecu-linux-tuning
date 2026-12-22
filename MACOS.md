@@ -2,13 +2,17 @@
 
 The macOS counterpart to the [Linux guide](README.md): PCLink running under
 Wine on an Apple Silicon Mac, with a native USB bridge for the ECU's
-built-in FT232H (`0403:7069`, "Link ECU").
+built-in FTDI chip (`0403:7069` FT232H or `0403:7068` FT-X, "Link ECU").
 
 > **Status: experimental.** PCLink G5 7.8.2 starts and runs under patched
-> Wine 11.18 on macOS 26 (M5 Pro). The USB bridge has been tested as far as
-> PCLink → Wine → bridge → device enumeration; **connecting to a live ECU
-> through it is not yet confirmed.** Linux remains the proven path — use it
-> if you need a known-good setup today.
+> Wine 11.18 on macOS 26 (M5 Pro) and macOS 27 (M1 Pro). Through the USB
+> bridge it has connected to a live G4X plug-in ECU (`0403:7068`, engine
+> off): tune download from the ECU, live values at about 45 updates a
+> second, PC logging, ECU log download, and recovery after a USB unplug.
+> **Writing to the ECU (table edits, Store, sending a file, firmware) is
+> untested**, as are a running engine and runs longer than a few minutes.
+> Linux remains the proven path — use it if you need a known-good setup
+> today, and keep firmware updates on Windows.
 
 ## Why macOS needs more than the Linux steps
 
@@ -43,11 +47,12 @@ Three things that just work on Linux break on a Mac:
 ## What you need
 
 - An Apple Silicon Mac with Rosetta 2
-  (`softwareupdate --install-rosetta --agree-to-license`).
+  (`softwareupdate --install-rosetta --agree-to-license`; it is not
+  installed by default, and Wine won't start without it).
 - [Homebrew](https://brew.sh).
 - Wine **devel 11.18** for macOS from
   [Gcenx/macOS_Wine_builds](https://github.com/Gcenx/macOS_Wine_builds/releases)
-  (`wine-devel-11.18-osx64.tar.xz`). Homebrew's `wine-stable` cask is
+  (`wine-devel-11.18-macos-x64.tar.xz`; older releases used `-osx64`). Homebrew's `wine-stable` cask is
   currently disabled because it fails Gatekeeper.
 - The PCLink installer (`PCLink EN <version>.exe`) from
   [Link's site](https://www.linkecu.com/software-support/pclink/).
@@ -61,12 +66,13 @@ modifies it, and you don't want a normal Wine update to overwrite it:
 
 ```bash
 mkdir -p ~/Applications
-tar -xf ~/Downloads/wine-devel-11.18-osx64.tar.xz -C /tmp
+tar -xf ~/Downloads/wine-devel-11.18-macos-x64.tar.xz -C /tmp
 mv "/tmp/Wine Devel.app" ~/Applications/"Wine PCLink.app"
 xattr -dr com.apple.quarantine ~/Applications/"Wine PCLink.app"
 ```
 
-The builds aren't signed, hence the quarantine removal.
+The builds aren't signed, hence the quarantine removal. (A tarball fetched
+with `curl` carries no quarantine flag, so there is nothing to remove.)
 
 ### 2. Patch Wine's `wow64cpu.dll`
 
@@ -86,9 +92,10 @@ export WINE=~/Applications/"Wine PCLink.app"/Contents/Resources/wine/bin/wine
 WINEPREFIX=~/.wine-pclink "$WINE" ~/Downloads/PCLink\ EN\ <version>.exe
 ```
 
-On macOS the installer defaulted to `C:\Program Files (x86)\PCLink G5\`
-(the Linux guide's install landed in `C:\Link G5\PCLink G5\`). If yours
-differs, set `PCLINK_EXE` for the launcher in step 6.
+On macOS the installer has landed in either `C:\Program Files (x86)\PCLink G5\`
+or `C:\Link G5\PCLink G5\` (the latter with a silent `/VERYSILENT`
+install, and on Linux). The launcher checks both; if yours is somewhere
+else, set `PCLINK_EXE` for the launcher in step 6.
 
 Then give Wine a stand-in for **Franklin Gothic Medium**, the font PCLink's
 gauges use for their titles and values. It ships with Windows, not macOS;
@@ -122,7 +129,7 @@ macOS 27 SDK's library stubs.
 PCLink loads `ftd2xx.dll` from its own folder. Keep the original:
 
 ```bash
-cd ~/.wine-pclink/drive_c/Program\ Files\ \(x86\)/PCLink\ G5
+cd ~/.wine-pclink/drive_c/Program\ Files\ \(x86\)/PCLink\ G5   # or drive_c/Link\ G5/PCLink\ G5
 mv ftd2xx.dll ftd2xx.dll.orig
 cp ~/path/to/this/repo/macos/ftdi-bridge/ftd2xx.dll .
 ```
@@ -182,13 +189,33 @@ PCLink only uses `FT_CreateDeviceInfoList`, `FT_GetDeviceInfoDetail`,
 follows D2XX semantics: block until all requested bytes arrive or the read
 timeout set with `FT_SetTimeouts` expires.
 
+The helper reads from the chip all the time, not only while PCLink is
+inside `FT_Read`. PCLink runs the link at 1,171,875 baud and reads each
+reply as a 6-byte header followed by the body; an FT-X chip buffers 512
+bytes, about 4 ms at that rate, so anything left in the chip between the
+two calls is lost. An earlier version that polled on demand failed the
+tune download with `Connection error: 1015 NOT_ENOUGH_BYTES_RET` (8,946
+bytes of a 9,422-byte block arrived). One thread doing back-to-back
+synchronous reads connected, but still delivered about one 1,954-byte
+live-data frame in 5,000 short; PCLink waits 300 ms and skips that sample.
+The helper now keeps eight bulk-IN transfers queued with the kernel and
+serves `FT_Read` from a ring buffer (no short frames in about 13,000).
+
+At open it also sets the chip's latency timer to 2 ms, the value Link's
+Windows driver package (`linkport.inf`) configures; libftdi would leave
+the chip default of 16 ms. The effect of this alone was not measured.
+
+After a dropped connection PCLink rescans every 250 ms and reopens the
+device by itself, including after the helper is restarted.
+
 Environment variables for `ftdi-bridge`:
 
 | Variable | Meaning |
 |---|---|
 | `FTDI_BRIDGE_PORT` | TCP port (default 7069; set the same in Wine's environment) |
 | `FTDI_BRIDGE_PIDS` | Comma-separated hex PIDs to expose, e.g. `7069` (default: all FTDI devices) |
-| `FTDI_BRIDGE_LOG` | Log every request to stderr |
+| `FTDI_BRIDGE_LOG` | Log every request to stderr, timestamped; `2` also dumps the first bytes of each read/write |
+| `FTDI_BRIDGE_LATENCY` | Latency timer in ms set at open (default 2, as Link's Windows driver sets; 0 leaves the chip's) |
 
 The bridge listens on loopback only, but any local process can talk to it
 while it's running.
@@ -213,8 +240,15 @@ Gothic Medium replacement from step 3 is missing. With a relay trace of
 **PCLink starts but no window appears.** It's off-screen; launch through
 `macos/pclink` (virtual desktop).
 
+**"Connection error: 1015 NOT_ENOUGH_BYTES_RET", or the Hz readout dips
+every few minutes.** Bytes are being lost between the chip and PCLink. Run
+the helper with `FTDI_BRIDGE_LOG=1` and look for `READ` lines where the
+second `n=` is smaller than the first.
+
 **PCLink finds no ECU.** Check the ECU is powered, then
-`ioreg -p IOUSB -l -w0 | grep -A2 '"idProduct" = 28777'` (0x7069). Run the
+`ioreg -p IOUSB -l -w0 | grep -A2 -E '"idProduct" = 2877[67]'`
+(0x7068 was seen on a G4X GTRLink plug-in, 0x7069 on the ECU this guide
+was first written with; Link's driver lists 0x7068-0x706F). Run the
 bridge in the foreground with `FTDI_BRIDGE_LOG=1 macos/ftdi-bridge/ftdi-bridge`
 and watch for `op 1` (device list) requests and open errors. If the helper
 isn't running, the DLL reports zero devices.
