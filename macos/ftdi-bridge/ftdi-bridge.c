@@ -5,7 +5,10 @@
  *   FTDI_BRIDGE_PORT  TCP port (default 7069)
  *   FTDI_BRIDGE_PIDS  comma-separated USB PIDs to expose (hex, VID 0403);
  *                     default: every FTDI device
- *   FTDI_BRIDGE_LOG   set to log every request to stderr
+ *   FTDI_BRIDGE_LOG   set to log every request to stderr (timestamped, ms);
+ *                     2 also dumps the first bytes of each read/write
+ *   FTDI_BRIDGE_LATENCY  latency timer in ms set at open (default 2, as
+ *                     Link's Windows driver INF sets; 0 leaves the chip's)
  */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -26,6 +29,9 @@
 #define FTDI_VID     0x0403
 #define MAX_DEVS     16
 #define HANDLE_BASE  0x100
+#define RING_SIZE    (4 << 20)
+#define NUM_XFERS    8
+#define XFER_SIZE    4096
 
 struct dev_entry {
     uint8_t bus, addr;
@@ -41,6 +47,21 @@ struct open_dev {
     uint32_t read_ms, write_ms;
     pthread_mutex_t read_lock, write_lock;
     struct bridge_info info;
+    /* The chip is polled continuously into this ring by NUM_XFERS bulk-IN
+     * transfers that stay queued in the kernel. The FT-X receive buffer is
+     * 512 bytes (about 4 ms at the ECU's 1.17 Mbaud): polling only while
+     * PCLink sits in FT_Read lost bytes between calls, and even a dedicated
+     * thread doing one synchronous read after another dropped part of about
+     * one frame in 5000 when it was descheduled between reads. */
+    pthread_t reader;
+    int reader_run, reader_err;
+    struct libusb_transfer *xfer[NUM_XFERS];
+    int xfers_active;
+    pthread_mutex_t ring_lock;
+    pthread_cond_t ring_cond;
+    unsigned char *ring;
+    size_t ring_head, ring_count;
+    uint64_t rx_total, rx_dropped;
 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -49,6 +70,8 @@ static struct dev_entry devs[MAX_DEVS];
 static int ndevs;
 static struct open_dev opens[MAX_DEVS];
 static int verbose;
+static int latency_ms = 2;
+static uint64_t now_ms(void);
 static uint16_t pid_filter[MAX_DEVS];
 static int npid_filter;
 
@@ -56,6 +79,7 @@ static void dbg(const char *fmt, ...)
 {
     va_list ap;
     if (!verbose) return;
+    fprintf(stderr, "%8llu ", (unsigned long long)now_ms());
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
@@ -133,9 +157,83 @@ static void enumerate(void)
     libusb_free_device_list(list, 1);
 }
 
+/* Bulk-IN completion: strip the two modem-status bytes that lead every
+ * USB packet, append the payload to the ring, and queue the transfer again. */
+static void LIBUSB_CALL xfer_done(struct libusb_transfer *t)
+{
+    struct open_dev *o = t->user_data;
+    int packet = o->ftdi->max_packet_size ? (int)o->ftdi->max_packet_size : 64;
+
+    if (t->actual_length > 2 &&
+        (t->status == LIBUSB_TRANSFER_COMPLETED || t->status == LIBUSB_TRANSFER_TIMED_OUT))
+    {
+        pthread_mutex_lock(&o->ring_lock);
+        for (int off = 0; off < t->actual_length; off += packet)
+        {
+            int len = t->actual_length - off < packet ? t->actual_length - off : packet;
+            for (int i = 2; i < len; i++)
+            {
+                if (o->ring_count == RING_SIZE) { o->rx_dropped++; continue; }
+                o->ring[(o->ring_head + o->ring_count++) % RING_SIZE] = t->buffer[off + i];
+                o->rx_total++;
+            }
+        }
+        pthread_cond_broadcast(&o->ring_cond);
+        pthread_mutex_unlock(&o->ring_lock);
+    }
+    if (o->reader_run &&
+        (t->status == LIBUSB_TRANSFER_COMPLETED || t->status == LIBUSB_TRANSFER_TIMED_OUT) &&
+        !libusb_submit_transfer(t))
+        return;
+    if (o->reader_run)
+    {
+        dbg("  reader: transfer ended, status %d\n", (int)t->status);
+        pthread_mutex_lock(&o->ring_lock);
+        o->reader_err = 1;
+        pthread_cond_broadcast(&o->ring_cond);
+        pthread_mutex_unlock(&o->ring_lock);
+    }
+    o->xfers_active--;
+}
+
+static void *reader_main(void *arg)
+{
+    struct open_dev *o = arg;
+    struct timeval tv = { 0, 100000 };
+
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    for (int i = 0; i < NUM_XFERS; i++)
+    {
+        libusb_fill_bulk_transfer(o->xfer[i], o->ftdi->usb_dev, (unsigned char)o->ftdi->out_ep,
+                                  malloc(XFER_SIZE), XFER_SIZE, xfer_done, o, 0);
+        o->xfer[i]->flags = LIBUSB_TRANSFER_FREE_BUFFER;
+        if (!libusb_submit_transfer(o->xfer[i])) o->xfers_active++;
+    }
+    if (!o->xfers_active)
+    {
+        pthread_mutex_lock(&o->ring_lock);
+        o->reader_err = 1;
+        pthread_cond_broadcast(&o->ring_cond);
+        pthread_mutex_unlock(&o->ring_lock);
+    }
+    while (o->reader_run && o->xfers_active) libusb_handle_events_timeout(o->ftdi->usb_ctx, &tv);
+    for (int i = 0; i < NUM_XFERS; i++) libusb_cancel_transfer(o->xfer[i]);
+    for (int tries = 0; o->xfers_active && tries < 20; tries++)
+        libusb_handle_events_timeout(o->ftdi->usb_ctx, &tv);
+    return NULL;
+}
+
 /* Caller holds lock. */
 static void free_dev(struct open_dev *o)
 {
+    o->reader_run = 0;
+    pthread_join(o->reader, NULL);
+    dbg("  closed: %llu bytes received, %llu dropped (ring full)\n",
+        (unsigned long long)o->rx_total, (unsigned long long)o->rx_dropped);
+    free(o->ring);
+    for (int i = 0; i < NUM_XFERS; i++) libusb_free_transfer(o->xfer[i]);
+    pthread_mutex_destroy(&o->ring_lock);
+    pthread_cond_destroy(&o->ring_cond);
     ftdi_usb_close(o->ftdi);
     ftdi_free(o->ftdi);
     pthread_mutex_destroy(&o->read_lock);
@@ -148,6 +246,9 @@ static void free_dev(struct open_dev *o)
 static void close_dev(struct open_dev *o)
 {
     o->in_use = 0;
+    pthread_mutex_lock(&o->ring_lock);
+    pthread_cond_broadcast(&o->ring_cond);
+    pthread_mutex_unlock(&o->ring_lock);
     if (!o->busy) free_dev(o);
 }
 
@@ -187,12 +288,38 @@ static uint32_t op_open(uint32_t index, uint32_t *handle)
         return FT_DEVICE_NOT_OPENED;
     }
     o->ftdi->usb_read_timeout = 100;
+    if (latency_ms > 0 && ftdi_set_latency_timer(o->ftdi, (unsigned char)latency_ms) < 0)
+        dbg("  set latency %d failed: %s\n", latency_ms, ftdi_get_error_string(o->ftdi));
+    {
+        unsigned char lat = 0;
+        ftdi_get_latency_timer(o->ftdi, &lat);
+        dbg("  opened %03u/%03u libftdi type %d latency %u ms max packet %u\n", e->bus, e->addr,
+            (int)o->ftdi->type, lat, o->ftdi->max_packet_size);
+    }
     o->in_use = 1;
     o->bus = e->bus;
     o->addr = e->addr;
     o->info = e->info;
     pthread_mutex_init(&o->read_lock, NULL);
     pthread_mutex_init(&o->write_lock, NULL);
+    pthread_mutex_init(&o->ring_lock, NULL);
+    pthread_cond_init(&o->ring_cond, NULL);
+    for (int i = 0; i < NUM_XFERS; i++) o->xfer[i] = libusb_alloc_transfer(0);
+    o->xfers_active = 0;
+    o->ring = malloc(RING_SIZE);
+    o->ring_head = o->ring_count = 0;
+    o->rx_total = o->rx_dropped = 0;
+    o->reader_err = 0;
+    o->reader_run = 1;
+    if (!o->ring || pthread_create(&o->reader, NULL, reader_main, o))
+    {
+        free(o->ring);
+        for (int i = 0; i < NUM_XFERS; i++) libusb_free_transfer(o->xfer[i]);
+        ftdi_usb_close(o->ftdi);
+        ftdi_free(o->ftdi);
+        memset(o, 0, sizeof(*o));
+        return FT_INSUFFICIENT_RESOURCES;
+    }
     *handle = HANDLE_BASE + (uint32_t)(o - opens);
     return FT_OK;
 }
@@ -208,23 +335,33 @@ static uint64_t now_ms(void)
  * expires (0 = wait forever), then return what we have. */
 static uint32_t op_read(struct open_dev *o, unsigned char *buf, uint32_t want, uint32_t *got)
 {
-    uint64_t deadline = o->read_ms ? now_ms() + o->read_ms : 0;
+    struct timespec until;
+    uint32_t n, st = FT_OK;
 
     *got = 0;
-    pthread_mutex_lock(&o->read_lock);
-    while (*got < want)
+    if (o->read_ms)
     {
-        int n = ftdi_read_data(o->ftdi, buf + *got, (int)(want - *got));
-        if (n < 0)
-        {
-            pthread_mutex_unlock(&o->read_lock);
-            return FT_IO_ERROR;
-        }
-        *got += n;
-        if (deadline && now_ms() >= deadline) break;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += o->read_ms / 1000;
+        until.tv_nsec += (long)(o->read_ms % 1000) * 1000000;
+        if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
     }
+    pthread_mutex_lock(&o->read_lock);
+    pthread_mutex_lock(&o->ring_lock);
+    while (o->ring_count < want && !o->reader_err && o->in_use)
+    {
+        if (!o->read_ms) pthread_cond_wait(&o->ring_cond, &o->ring_lock);
+        else if (pthread_cond_timedwait(&o->ring_cond, &o->ring_lock, &until)) break;
+    }
+    n = o->ring_count < want ? (uint32_t)o->ring_count : want;
+    for (uint32_t i = 0; i < n; i++) buf[i] = o->ring[(o->ring_head + i) % RING_SIZE];
+    o->ring_head = (o->ring_head + n) % RING_SIZE;
+    o->ring_count -= n;
+    if (o->reader_err && n < want) st = FT_IO_ERROR;
+    pthread_mutex_unlock(&o->ring_lock);
     pthread_mutex_unlock(&o->read_lock);
-    return FT_OK;
+    *got = n;
+    return st;
 }
 
 static uint32_t op_write(struct open_dev *o, const unsigned char *buf, uint32_t len, uint32_t *written)
@@ -265,6 +402,16 @@ static int send_all(int fd, const void *buf, size_t len)
     return 0;
 }
 
+static void dump(const char *tag, const unsigned char *buf, uint32_t n)
+{
+    char line[3 * 32 + 1];
+    uint32_t i, m = n > 32 ? 32 : n;
+
+    if (verbose < 2 || !n) return;
+    for (i = 0; i < m; i++) sprintf(line + 3 * i, "%02x ", buf[i]);
+    dbg("  %s %s%s\n", tag, line, n > m ? "..." : "");
+}
+
 static void *serve(void *arg)
 {
     int fd = (int)(intptr_t)arg;
@@ -303,6 +450,7 @@ static void *serve(void *arg)
             }
             dbg("%s h=%x n=%u -> st=%u n=%u\n", req.op == OP_READ ? "READ" : "WRITE", req.handle,
                  req.op == OP_READ ? req.arg0 : req.len, resp.status, req.op == OP_READ ? resp.len : resp.val0);
+            if (req.op == OP_READ) dump("<", buf, resp.len); else dump(">", buf, req.len);
         }
         else
         {
@@ -332,6 +480,7 @@ static void *serve(void *arg)
             case OP_BAUD:
                 if (!o) { resp.status = FT_INVALID_HANDLE; break; }
                 if (ftdi_set_baudrate(o->ftdi, (int)req.arg0) < 0) resp.status = FT_INVALID_BAUD_RATE;
+                dbg("  baud %u requested, %d set\n", req.arg0, o->ftdi->baudrate);
                 break;
             case OP_DATACHAR:
                 if (!o) { resp.status = FT_INVALID_HANDLE; break; }
@@ -342,8 +491,21 @@ static void *serve(void *arg)
                 break;
             case OP_PURGE:
                 if (!o) { resp.status = FT_INVALID_HANDLE; break; }
-                if ((req.arg0 & FT_PURGE_RX) && ftdi_tciflush(o->ftdi) < 0) resp.status = FT_IO_ERROR;
-                if ((req.arg0 & FT_PURGE_TX) && ftdi_tcoflush(o->ftdi) < 0) resp.status = FT_IO_ERROR;
+                /* Raw SIO_RESET requests (same values as libftdi 1.5's
+                 * ftdi_tciflush/ftdi_tcoflush) so the reader thread's
+                 * libftdi read state isn't touched from this thread. */
+                if ((req.arg0 & FT_PURGE_RX) &&
+                    libusb_control_transfer(o->ftdi->usb_dev, 0x40, 0, 2, o->ftdi->index, NULL, 0, 1000) < 0)
+                    resp.status = FT_IO_ERROR;
+                if ((req.arg0 & FT_PURGE_TX) &&
+                    libusb_control_transfer(o->ftdi->usb_dev, 0x40, 0, 1, o->ftdi->index, NULL, 0, 1000) < 0)
+                    resp.status = FT_IO_ERROR;
+                if (req.arg0 & FT_PURGE_RX)
+                {
+                    pthread_mutex_lock(&o->ring_lock);
+                    o->ring_head = o->ring_count = 0;
+                    pthread_mutex_unlock(&o->ring_lock);
+                }
                 break;
             case OP_TIMEOUTS:
                 if (!o) { resp.status = FT_INVALID_HANDLE; break; }
@@ -371,7 +533,8 @@ int main(void)
     int srv, one = 1;
     int port = BRIDGE_DEFAULT_PORT;
 
-    verbose = getenv("FTDI_BRIDGE_LOG") != NULL;
+    if ((env = getenv("FTDI_BRIDGE_LOG"))) verbose = atoi(env) > 1 ? 2 : 1;
+    if ((env = getenv("FTDI_BRIDGE_LATENCY"))) latency_ms = atoi(env);
     if ((env = getenv("FTDI_BRIDGE_PORT")) && atoi(env) > 0) port = atoi(env);
     if ((env = getenv("FTDI_BRIDGE_PIDS")))
     {
